@@ -35,7 +35,10 @@ async def get_current_user(
 
     try:
         payload = jwt.decode(
-            token, settings.PUBLIC_KEY, algorithms=[settings.ALGORITHM]
+            token,
+            settings.PUBLIC_KEY,
+            algorithms=[settings.ALGORITHM],
+            audience="idp-api",
         )
 
         user_id = payload.get("sub")

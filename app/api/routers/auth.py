@@ -6,6 +6,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from app.api.dependencies import get_oauth_client_repo, get_user_repo
+from app.config import settings
 from app.core.cache import get_and_delete_authorization_code, save_authorization_code
 from app.core.security import create_access_token, verify_password
 from app.repositories.oauth_client import OAuthClientRepository
@@ -56,11 +57,25 @@ async def exchange_code_for_token(
             detail="Authorization code does not belong to this client",
         )
 
-    jwt_payload = {"sub": redis_payload["user_id"], "aud": client_id}
+    if redis_payload["redirect_uri"] != redirect_uri:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="redirect_uri does not match authorization request",
+        )
+
+    jwt_payload = {
+        "sub": redis_payload["user_id"],
+        "aud": [client_id, "idp-api"],
+        "azp": client_id,
+    }
 
     access_token = create_access_token(data=jwt_payload)
 
-    return {"access_token": access_token, "token_type": "bearer", "expires_in": 3600}
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    }
 
 
 @router.get("/authorize", response_class=HTMLResponse)
@@ -104,9 +119,21 @@ async def process_login(
     redirect_uri: str = Form(...),
     state: str = Form(None),
     user_repo: UserRepository = Depends(get_user_repo),
+    client_repo: OAuthClientRepository = Depends(get_oauth_client_repo),
 ):
-    user = await user_repo.get_user_by_email(email)
 
+    client = await client_repo.get_client_by_id(client_id)
+    if not client:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid client_id"
+        )
+
+    if redirect_uri not in client.redirect_uris:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid redirect_uri"
+        )
+
+    user = await user_repo.get_user_by_email(email)
     if not user:
         return templates.TemplateResponse(
             request=request,
@@ -134,7 +161,10 @@ async def process_login(
     auth_code = secrets.token_urlsafe(32)
 
     await save_authorization_code(
-        code=auth_code, user_id=str(user.id), client_id=client_id
+        code=auth_code,
+        user_id=str(user.id),
+        client_id=client_id,
+        redirect_uri=redirect_uri,
     )
 
     query_params = {"code": auth_code}

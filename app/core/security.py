@@ -34,7 +34,10 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
     to_encode.update({"exp": expire, "iat": datetime.now(timezone.utc)})
 
     encoded_jwt = jwt.encode(
-        to_encode, settings.PRIVATE_KEY, algorithm=settings.ALGORITHM
+        to_encode,
+        settings.PRIVATE_KEY,
+        algorithm=settings.ALGORITHM,
+        headers={"kid": settings.KEY_ID},
     )
 
     return encoded_jwt

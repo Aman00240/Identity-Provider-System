@@ -11,6 +11,7 @@ from alembic import context
 from app.config import settings
 from app.core.database_con import Base
 from app.models.oauth_client import OAuthClient
+from app.models.refresh_token import RefreshToken
 from app.models.user import User
 
 sys.path.insert(0, dirname(dirname(abspath(__file__))))

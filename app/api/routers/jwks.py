@@ -36,7 +36,7 @@ async def get_jwks():
         "kty": "RSA",
         "use": "sig",
         "alg": settings.ALGORITHM,
-        "kid": "idp-key-1",
+        "kid": settings.KEY_ID,
         "n": int_to_base64url(public_numbers.n),
         "e": int_to_base64url(public_numbers.e),
     }
