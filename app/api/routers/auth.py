@@ -1,15 +1,22 @@
 import secrets
+import uuid
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from app.api.dependencies import get_oauth_client_repo, get_user_repo
+from app.api.dependencies import (
+    get_oauth_client_repo,
+    get_refresh_token_repo,
+    get_user_repo,
+)
 from app.config import settings
 from app.core.cache import get_and_delete_authorization_code, save_authorization_code
 from app.core.security import create_access_token, verify_password
 from app.repositories.oauth_client import OAuthClientRepository
+from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -17,65 +24,147 @@ templates = Jinja2Templates(directory="app/templates")
 
 
 @router.post("/token")
-async def exchange_code_for_token(
+async def token_endpoint(
     grant_type: str = Form(...),
-    code: str = Form(...),
-    redirect_uri: str = Form(...),
+    code: str | None = Form(None),
+    redirect_uri: str | None = Form(None),
+    refresh_token: str | None = Form(None),
     client_id: str = Form(...),
     client_secret: str = Form(...),
     client_repo: OAuthClientRepository = Depends(get_oauth_client_repo),
+    refresh_token_repo: RefreshTokenRepository = Depends(get_refresh_token_repo),
 ):
-    if grant_type != "authorization_code":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="unsupported_grant_type"
-        )
     client = await client_repo.get_client_by_id(client_id)
-
-    if not client:
+    if not client or not verify_password(client_secret, client.client_secret_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid client credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not verify_password(client_secret, client.client_secret_hash):
+
+    if grant_type == "authorization_code":
+        if not code or not redirect_uri:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="code and redirect_uri are required for authorization_code grant",
+            )
+
+        redis_payload = await get_and_delete_authorization_code(code)
+
+        if not redis_payload:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired authorization code",
+            )
+
+        if redis_payload["client_id"] != client_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Authorization code does not belong to this client",
+            )
+
+        if redis_payload["redirect_uri"] != redirect_uri:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="redirect_uri does not match authorization request",
+            )
+        user_id_str = redis_payload["user_id"]
+        jwt_payload = {
+            "sub": user_id_str,
+            "aud": [client_id, "idp-api"],
+            "azp": client_id,
+        }
+
+        access_token = create_access_token(data=jwt_payload)
+
+        raw_refresh_token, _ = await refresh_token_repo.create_refresh_token(
+            user_id=uuid.UUID(user_id_str), client_id=client_id
+        )
+
+        return {
+            "access_token": access_token,
+            "refresh_token": raw_refresh_token,
+            "token_type": "bearer",
+            "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        }
+    if grant_type == "refresh_token":
+        if not refresh_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="refresh_token is required",
+            )
+
+        stored_token = await refresh_token_repo.get_by_raw_token(refresh_token)
+        if not stored_token:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_grant",
+            )
+
+        if stored_token.revoked:
+            await refresh_token_repo.revoke_family(stored_token.family_id)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_grant",
+            )
+
+        if stored_token.client_id != client_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_grant",
+            )
+
+        if stored_token.expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="invalid_grant"
+            )
+
+        new_refresh_token, _ = await refresh_token_repo.rotate_refresh_token(
+            stored_token
+        )
+
+        jwt_payload = {
+            "sub": str(stored_token.user_id),
+            "aud": [client_id, "idp-api"],
+            "azp": client_id,
+        }
+
+        access_token = create_access_token(data=jwt_payload)
+
+        return {
+            "access_token": access_token,
+            "refresh_token": new_refresh_token,
+            "token_type": "bearer",
+            "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        }
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="unsupported_grant_type",
+    )
+
+
+@router.post("/revoke", status_code=status.HTTP_200_OK)
+async def revoke_token(
+    token: str = Form(...),
+    client_id: str = Form(...),
+    client_secret: str = Form(...),
+    client_repo: OAuthClientRepository = Depends(get_oauth_client_repo),
+    refresh_token_repo: RefreshTokenRepository = Depends(get_refresh_token_repo),
+):
+    client = await client_repo.get_client_by_id(client_id)
+    if not client or not verify_password(client_secret, client.client_secret_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid client credentials",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    redis_payload = await get_and_delete_authorization_code(code)
 
-    if not redis_payload:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired authorization code",
-        )
+    stored_token = await refresh_token_repo.get_by_raw_token(token)
 
-    if redis_payload["client_id"] != client_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Authorization code does not belong to this client",
-        )
+    if stored_token and stored_token.client_id == client_id:
+        await refresh_token_repo.revoke_family(stored_token.family_id)
 
-    if redis_payload["redirect_uri"] != redirect_uri:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="redirect_uri does not match authorization request",
-        )
-
-    jwt_payload = {
-        "sub": redis_payload["user_id"],
-        "aud": [client_id, "idp-api"],
-        "azp": client_id,
-    }
-
-    access_token = create_access_token(data=jwt_payload)
-
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-    }
+    return {"status": "revoked"}
 
 
 @router.get("/authorize", response_class=HTMLResponse)

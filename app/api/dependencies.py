@@ -7,7 +7,14 @@ from starlette.status import HTTP_401_UNAUTHORIZED
 from app.config import settings
 from app.core.database_con import get_session
 from app.repositories.oauth_client import OAuthClientRepository
+from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
+
+
+async def get_refresh_token_repo(
+    session: AsyncSession = Depends(get_session),
+) -> RefreshTokenRepository:
+    return RefreshTokenRepository(session)
 
 
 async def get_user_repo(session: AsyncSession = Depends(get_session)) -> UserRepository:
