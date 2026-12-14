@@ -14,7 +14,11 @@ from app.api.dependencies import (
 )
 from app.config import settings
 from app.core.cache import get_and_delete_authorization_code, save_authorization_code
-from app.core.security import create_access_token, verify_password
+from app.core.security import (
+    create_access_token,
+    verify_password,
+    verify_pkce_challenge,
+)
 from app.repositories.oauth_client import OAuthClientRepository
 from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
@@ -31,6 +35,7 @@ async def token_endpoint(
     refresh_token: str | None = Form(None),
     client_id: str = Form(...),
     client_secret: str = Form(...),
+    code_verifier: str | None = Form(None),
     client_repo: OAuthClientRepository = Depends(get_oauth_client_repo),
     refresh_token_repo: RefreshTokenRepository = Depends(get_refresh_token_repo),
 ):
@@ -43,10 +48,10 @@ async def token_endpoint(
         )
 
     if grant_type == "authorization_code":
-        if not code or not redirect_uri:
+        if not code or not redirect_uri or not code_verifier:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="code and redirect_uri are required for authorization_code grant",
+                detail="code, redirect_uri, and code_verifier are required for authorization_code grant",
             )
 
         redis_payload = await get_and_delete_authorization_code(code)
@@ -68,6 +73,13 @@ async def token_endpoint(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="redirect_uri does not match authorization request",
             )
+
+        if not verify_pkce_challenge(code_verifier, redis_payload["code_challenge"]):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid_grant",
+            )
+
         user_id_str = redis_payload["user_id"]
         jwt_payload = {
             "sub": user_id_str,
@@ -173,6 +185,8 @@ async def authorize_user(
     response_type: str = Query(..., pattern="^code$"),
     client_id: str = Query(...),
     redirect_uri: str = Query(...),
+    code_challenge: str = Query(..., min_length=43, max_length=128),
+    code_challenge_method: str = Query("S256", pattern="^S256$"),
     state: str = Query(None),
     client_repo: OAuthClientRepository = Depends(get_oauth_client_repo),
 ):
@@ -195,6 +209,8 @@ async def authorize_user(
             "client_id": client_id,
             "redirect_uri": redirect_uri,
             "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": code_challenge_method,
         },
     )
 
@@ -206,6 +222,8 @@ async def process_login(
     password: str = Form(...),
     client_id: str = Form(...),
     redirect_uri: str = Form(...),
+    code_challenge: str = Form(..., min_length=43, max_length=128),
+    code_challenge_method: str = Form("S256", pattern="^S256$"),
     state: str = Form(None),
     user_repo: UserRepository = Depends(get_user_repo),
     client_repo: OAuthClientRepository = Depends(get_oauth_client_repo),
@@ -223,7 +241,7 @@ async def process_login(
         )
 
     user = await user_repo.get_user_by_email(email)
-    if not user:
+    if not user or not verify_password(password, user.hashed_password):
         return templates.TemplateResponse(
             request=request,
             name="login.html",
@@ -231,18 +249,8 @@ async def process_login(
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "state": state,
-                "error": "Invalid Email or Password",
-            },
-        )
-
-    if not verify_password(password, user.hashed_password):
-        return templates.TemplateResponse(
-            request=request,
-            name="login.html",
-            context={
-                "client_id": client_id,
-                "redirect_uri": redirect_uri,
-                "state": state,
+                "code_challenge": code_challenge,
+                "code_challenge_method": code_challenge_method,
                 "error": "Invalid Email or Password",
             },
         )
@@ -254,6 +262,8 @@ async def process_login(
         user_id=str(user.id),
         client_id=client_id,
         redirect_uri=redirect_uri,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
     )
 
     query_params = {"code": auth_code}

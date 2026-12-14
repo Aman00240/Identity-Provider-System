@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -24,6 +26,16 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_pkce_challenge(code_verifier: str, code_challenge: str) -> bool:
+    if not (43 <= len(code_verifier) <= 128):
+        return False
+
+    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+    computed_challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+    return secrets.compare_digest(computed_challenge, code_challenge)
 
 
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:

@@ -20,7 +20,7 @@ class RefreshTokenRepository:
         raw_token = secrets.token_urlsafe(64)
         token_record = RefreshToken(
             token_hash=hash_token(raw_token),
-            family_id=family_id or uuid.UUID,
+            family_id=family_id or uuid.uuid4(),
             user_id=user_id,
             client_id=client_id,
             expires_at=datetime.now(timezone.utc)
@@ -39,7 +39,7 @@ class RefreshTokenRepository:
             .where(RefreshToken.token_hash == hash_token(raw_token))
             .with_for_update()
         )
-        
+
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
