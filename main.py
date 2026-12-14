@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-from app.api.routers import auth, oauth_clients, users
+from app.api.routers import auth, jwks, oauth_clients, users
 
 app = FastAPI(
     title="Identity Provider API",
@@ -11,6 +11,7 @@ app = FastAPI(
 app.include_router(users.router)
 app.include_router(oauth_clients.router)
 app.include_router(auth.router)
+app.include_router(jwks.router)
 
 
 @app.get("/health", tags=["System"])
